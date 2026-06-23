@@ -58,6 +58,7 @@ public class FaderPort2Extension extends ControllerExtension
    private HardwareSurface mHardwareSurface;
    private HardwareSlider mFader;
    private HardwareButton mFaderTouch;
+   private AbsoluteHardwareControlBinding mFaderBinding; // Current active fader binding
    private RelativeHardwareKnob mEncoder;
    private MidiOut mMidiOut;
 
@@ -121,7 +122,6 @@ public class FaderPort2Extension extends ControllerExtension
    private CursorRemoteControlsPage mRemoteControls;
    private MasterTrack mMasterTrack;
    private Application mApplication;
-   private Arranger mArranger;
 
    // ---- Layer Framework ----
    private Layers mLayers;
@@ -143,10 +143,8 @@ public class FaderPort2Extension extends ControllerExtension
    private Layer mFlipLayer;
 
    // ---- State ----
-   private boolean mIsShiftHeld = false;
-   private boolean mMasterModeActive = false;
-   private boolean mDeviceModeActive = false;
-   private boolean mFlipModeActive = false;
+   private FaderModeState mFaderModeState;
+   private BindingHelper mBindingHelper;
    private Layer mSavedEncoderLayer = null; // saved while device mode suspends encoder group
 
    protected FaderPort2Extension(
@@ -161,11 +159,27 @@ public class FaderPort2Extension extends ControllerExtension
    {
       final ControllerHost host = getHost();
 
-      // 1. MIDI I/O
-      final MidiIn midiIn = host.getMidiInPort(0);
-      mMidiOut = host.getMidiOutPort(0);
+      setupMidiAndBitwigObjects(host);
+      subscribeBitwigObservers();
 
-      // 2. Bitwig API objects
+      mHardwareSurface = host.createHardwareSurface();
+      createHardwareControls(host.getMidiInPort(0));
+      subscribeHardwareObservers();
+
+      // Initialize compact state holder and binding helper (uses encoder created above)
+      mFaderModeState = new FaderModeState();
+      mBindingHelper = new BindingHelper(host, mEncoder);
+
+      mLayers = new Layers(this);
+      createLayers();
+
+      startKeepAlive();
+      host.println("FaderPort v2 initialized.");
+   }
+
+   private void setupMidiAndBitwigObjects(final ControllerHost host)
+   {
+      mMidiOut = host.getMidiOutPort(0);
       mTransport = host.createTransport();
       mCursorTrack = host.createCursorTrack("fp2_cursor", "FP2 Cursor", 0, 0, true);
       mCursorDevice = mCursorTrack.createCursorDevice("fp2_device", "FP2 Device", 0,
@@ -173,9 +187,10 @@ public class FaderPort2Extension extends ControllerExtension
       mRemoteControls = mCursorDevice.createCursorRemoteControlsPage(1);
       mMasterTrack = host.createMasterTrack(0);
       mApplication = host.createApplication();
-      mArranger = host.createArranger();
+   }
 
-      // Subscribe to all values read during flush/updateHardware
+   private void subscribeBitwigObservers()
+   {
       mTransport.isPlaying().addValueObserver(v -> {});
       mTransport.isArrangerRecordEnabled().addValueObserver(v -> {});
       mTransport.isArrangerLoopEnabled().addValueObserver(v -> {});
@@ -188,26 +203,20 @@ public class FaderPort2Extension extends ControllerExtension
       mCursorTrack.name().addValueObserver(v -> {});
       mCursorDevice.isEnabled().addValueObserver(v -> {});
       mCursorDevice.isPinned().addValueObserver(v -> {});
-      mRemoteControls.getParameter(0).name().addValueObserver(v -> {});
+      getDeviceControl().name().addValueObserver(v -> {});
+   }
 
-      // 3. Hardware surface
-      mHardwareSurface = host.createHardwareSurface();
-      createHardwareControls(midiIn);
-
-      // Subscribe hardware button isPressed() values used in LED suppliers
+   private void subscribeHardwareObservers()
+   {
       mRewindButton.isPressed().addValueObserver(v -> {});
       mFfwdButton.isPressed().addValueObserver(v -> {});
       mShiftButton.isPressed().addValueObserver(v -> {});
       mFaderTouch.isPressed().addValueObserver(v -> {});
+   }
 
-      // 4. Create layers
-      mLayers = new Layers(this);
-      createLayers();
-
-      // 5. Keep-alive timer
-      startKeepAlive();
-
-      host.println("FaderPort v2 initialized.");
+   private RemoteControl getDeviceControl()
+   {
+      return mRemoteControls.getParameter(0);
    }
 
    // ===========================================================================
@@ -237,16 +246,9 @@ public class FaderPort2Extension extends ControllerExtension
          midiIn.createNoteOffActionMatcher(0, NOTE_FADER_TOUCH));
       mFader.setHardwareButton(mFaderTouch);
 
-      // Bypass Bitwig's pickup/takeover mode for the motorized fader.
-      // When the user is physically touching the fader, directly apply its
-      // 14-bit pitch bend value to the active target — no pickup delay.
-      midiIn.setMidiCallback((status, data1, data2) -> {
-         if (status == 0xE0 && mFaderTouch.isPressed().get())
-         {
-            final int value14bit = (data1 & 0x7F) | ((data2 & 0x7F) << 7);
-            getActiveFaderTarget().set(value14bit / 16383.0);
-         }
-      });
+      // The hardware binding created in updateFaderHardwareBinding() will handle
+      // sending fader values to the DAW. The motor fader position is updated by
+      // the value observers for each fader target.
    }
 
    private void createClickEncoder(final MidiIn midiIn)
@@ -457,107 +459,285 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initDefaultLayer()
    {
-      // Transport: Play
-      bindPressed(mDefaultLayer, mPlayButton, () -> mTransport.play());
+      initTransportBindings();
+      initShiftTracking();
+      initFaderFeedback();
+      initEncoderModeButtons();
+      initFaderModeButtons();
+   }
+
+   private void initTransportBindings()
+   {
+      mBindingHelper.bindPressed(mDefaultLayer, mPlayButton, this::togglePlayback);
       mPlayLight.isOn().setValueSupplier(mTransport.isPlaying());
 
-      // Transport: Stop
-      bindPressed(mDefaultLayer, mStopButton, () -> mTransport.stop());
+      mBindingHelper.bindPressed(mDefaultLayer, mStopButton, this::stopPlayback);
       mStopLight.isOn().setValueSupplier(() -> !mTransport.isPlaying().get());
 
-      // Transport: Record
-      bindPressed(mDefaultLayer, mRecordButton,
-         () -> mTransport.isArrangerRecordEnabled().toggle());
+      mBindingHelper.bindPressed(mDefaultLayer, mRecordButton,
+         this::toggleRecord);
       mRecordLight.isOn().setValueSupplier(mTransport.isArrangerRecordEnabled());
 
-      // Transport: Loop
-      bindPressed(mDefaultLayer, mLoopButton,
-         () -> mTransport.isArrangerLoopEnabled().toggle());
+      mBindingHelper.bindPressed(mDefaultLayer, mLoopButton,
+         this::toggleLoop);
       mLoopLight.isOn().setValueSupplier(mTransport.isArrangerLoopEnabled());
 
-      // Transport: Click (metronome)
-      bindPressed(mDefaultLayer, mClickButton,
-         () -> mTransport.isMetronomeEnabled().toggle());
+      mBindingHelper.bindPressed(mDefaultLayer, mClickButton,
+         this::toggleMetronome);
       mClickLight.isOn().setValueSupplier(mTransport.isMetronomeEnabled());
 
-      // Transport: Rewind / FFwd
-      bindPressed(mDefaultLayer, mRewindButton, () -> mTransport.rewind());
-      bindPressed(mDefaultLayer, mFfwdButton, () -> mTransport.fastForward());
+      mBindingHelper.bindPressed(mDefaultLayer, mRewindButton, this::rewindTransport);
+      mBindingHelper.bindPressed(mDefaultLayer, mFfwdButton, this::fastForwardTransport);
       mRewindLight.isOn().setValueSupplier(mRewindButton.isPressed());
       mFfwdLight.isOn().setValueSupplier(mFfwdButton.isPressed());
+   }
 
-      // Shift tracking
-      bindPressed(mDefaultLayer, mShiftButton, () -> {
-         mIsShiftHeld = true;
+   private void initShiftTracking()
+   {
+      mBindingHelper.bindPressed(mDefaultLayer, mShiftButton, () -> {
+         mFaderModeState.setShiftHeld(true);
          mShiftLayer.activate();
       });
-      bindReleased(mDefaultLayer, mShiftButton, () -> {
-         mIsShiftHeld = false;
+      mBindingHelper.bindReleased(mDefaultLayer, mShiftButton, () -> {
+         mFaderModeState.setShiftHeld(false);
          mShiftLayer.deactivate();
       });
       mShiftLight.isOn().setValueSupplier(mShiftButton.isPressed());
+   }
 
-      // Fader is managed outside the layer system - see updateFaderHardwareBinding()
-      // Motor fader feedback: observers for all potential fader targets (normalized 0.0-1.0)
-      mCursorTrack.volume().value().addValueObserver(v -> { if (!mMasterModeActive && !mDeviceModeActive && !mFlipModeActive) onFaderTargetChanged(v); });
-      mMasterTrack.volume().value().addValueObserver(v -> { if (mMasterModeActive) onFaderTargetChanged(v); });
-      mRemoteControls.getParameter(0).value().addValueObserver(v -> { if (mDeviceModeActive) onFaderTargetChanged(v); });
-      mCursorTrack.pan().value().addValueObserver(v -> { if (mFlipModeActive) onFaderTargetChanged(v); });
-      // Bind fader to default target
+   private void initFaderFeedback()
+   {
+      mCursorTrack.volume().value().addValueObserver(
+         value -> { if (isDefaultFaderModeActive()) onFaderTargetChanged(value); });
+      mMasterTrack.volume().value().addValueObserver(
+         value -> { if (mFaderModeState.isMasterModeActive()) onFaderTargetChanged(value); });
+      getDeviceControl().value().addValueObserver(
+         value -> { if (mFaderModeState.isDeviceModeActive()) onFaderTargetChanged(value); });
+      mCursorTrack.pan().value().addValueObserver(
+         value -> { if (mFaderModeState.isFlipModeActive()) onFaderTargetChanged(value); });
+
       updateFaderHardwareBinding();
+   }
 
-      // Encoder mode buttons
-      bindPressed(mDefaultLayer, mPanButton, () -> {
-         if (!mIsShiftHeld) mEncoderModeGroup.setActiveLayer(mPanLayer);
-      });
-      bindPressed(mDefaultLayer, mChannelButton,
+   private void initEncoderModeButtons()
+   {
+      mBindingHelper.bindPressed(mDefaultLayer, mPanButton,
+         () -> runIfNotShiftHeld(() -> mEncoderModeGroup.setActiveLayer(mPanLayer)));
+      mBindingHelper.bindPressed(mDefaultLayer, mChannelButton,
          () -> mEncoderModeGroup.setActiveLayer(mChannelNavLayer));
-      bindPressed(mDefaultLayer, mScrollButton,
+      mBindingHelper.bindPressed(mDefaultLayer, mScrollButton,
          () -> mEncoderModeGroup.setActiveLayer(mScrollLayer));
-      bindPressed(mDefaultLayer, mMarkerButton,
+      mBindingHelper.bindPressed(mDefaultLayer, mMarkerButton,
          () -> mEncoderModeGroup.setActiveLayer(mMarkerLayer));
+   }
 
-      // Fader mode buttons
-      bindPressed(mDefaultLayer, mMasterButton, () -> {
-         if (!mIsShiftHeld)
-         {
-            mMasterModeActive = !mMasterModeActive;
-            mMasterLayer.setIsActive(mMasterModeActive);
-            if (mMasterModeActive)
+   private void initFaderModeButtons()
+   {
+      mBindingHelper.bindPressed(mDefaultLayer, mMasterButton, () -> {
+         runIfNotShiftHeld(() -> {
+            mFaderModeState.setMasterModeActive(!mFaderModeState.isMasterModeActive());
+            mMasterLayer.setIsActive(mFaderModeState.isMasterModeActive());
+            if (mFaderModeState.isMasterModeActive())
             {
-               mDeviceModeActive = false;
+               mFaderModeState.setDeviceModeActive(false);
                mDeviceLayer.setIsActive(false);
             }
             updateFaderBinding();
-         }
+         });
       });
-      mMasterLight.isOn().setValueSupplier(() -> mMasterModeActive);
+      mMasterLight.isOn().setValueSupplier(() -> mFaderModeState.isMasterModeActive());
 
-      bindPressed(mDefaultLayer, mSectionButton, () -> {
-         if (!mIsShiftHeld)
-         {
-            mDeviceModeActive = !mDeviceModeActive;
-            mDeviceLayer.setIsActive(mDeviceModeActive);
-            if (mDeviceModeActive)
-            {
-               mMasterModeActive = false;
-               mMasterLayer.setIsActive(false);
-               // Suspend the encoder mode group so the device layer's
-               // encoder binding is the only one active
-               mSavedEncoderLayer = mEncoderModeGroup.getActiveLayer();
-               mEncoderModeGroup.setActiveLayer(null);
-            }
-            else
-            {
-               // Restore the previous encoder mode
-               mEncoderModeGroup.setActiveLayer(
-                  mSavedEncoderLayer != null ? mSavedEncoderLayer : mPanLayer);
-               mSavedEncoderLayer = null;
-            }
+      mBindingHelper.bindPressed(mDefaultLayer, mSectionButton, () -> {
+         runIfNotShiftHeld(() -> {
+            toggleDeviceMode();
             updateFaderBinding();
-         }
+         });
       });
-      mSectionLight.isOn().setValueSupplier(() -> mDeviceModeActive);
+      mSectionLight.isOn().setValueSupplier(() -> mFaderModeState.isDeviceModeActive());
+   }
+
+   private void togglePlayback()
+   {
+      // Toggle playback: stop if playing, otherwise start playback
+      if (mTransport.isPlaying().get())
+      {
+         mTransport.stop();
+      }
+      else
+      {
+         mTransport.play();
+      }
+   }
+
+   private void stopPlayback()
+   {
+      mTransport.stop();
+   }
+
+   private void startPlayback()
+   {
+      mTransport.play();
+   }
+
+   private void toggleRecord()
+   {
+      mTransport.isArrangerRecordEnabled().toggle();
+   }
+
+   private void toggleLoop()
+   {
+      mTransport.isArrangerLoopEnabled().toggle();
+   }
+
+   private void toggleMetronome()
+   {
+      mTransport.isMetronomeEnabled().toggle();
+   }
+
+   private void rewindTransport()
+   {
+      mTransport.rewind();
+   }
+
+   private void fastForwardTransport()
+   {
+      mTransport.fastForward();
+   }
+
+   private void runIfNotShiftHeld(final Runnable action)
+   {
+      if (!isShiftHeld())
+      {
+         action.run();
+      }
+   }
+
+   private void undoAction()
+   {
+      mApplication.undo();
+   }
+
+   private void redoAction()
+   {
+      mApplication.redo();
+   }
+
+   private void clearAllSolos()
+   {
+      mCursorTrack.solo().set(false);
+   }
+
+   private void clearAllMutes()
+   {
+      mCursorTrack.mute().set(false);
+   }
+
+   private void toggleFlipMode()
+   {
+      mFaderModeState.setFlipModeActive(!mFaderModeState.isFlipModeActive());
+      mFlipLayer.setIsActive(mFaderModeState.isFlipModeActive());
+      updateFaderBinding();
+   }
+
+   private void toggleNoteEditorAction()
+   {
+      mApplication.toggleNoteEditor();
+   }
+
+   private void toggleMixerAction()
+   {
+      mApplication.toggleMixer();
+   }
+
+   private void toggleDevicesAction()
+   {
+      mApplication.toggleDevices();
+   }
+
+   private void toggleBrowserAction()
+   {
+      mApplication.toggleBrowserVisibility();
+   }
+
+   // Encoder helper methods
+   private void resetPan()
+   {
+      mCursorTrack.pan().reset();
+   }
+
+   private void selectPreviousTrack()
+   {
+      mCursorTrack.selectPrevious();
+   }
+
+   private void selectNextTrack()
+   {
+      mCursorTrack.selectNext();
+   }
+
+   private void scrollLeft()
+   {
+      mTransport.incPosition(-1, true);
+   }
+
+   private void scrollRight()
+   {
+      mTransport.incPosition(1, true);
+   }
+
+   private void jumpToPreviousMarker()
+   {
+      mTransport.jumpToPreviousCueMarker();
+   }
+
+   private void jumpToNextMarker()
+   {
+      mTransport.jumpToNextCueMarker();
+   }
+
+   private void deviceSelectPrevious()
+   {
+      mRemoteControls.selectPrevious();
+   }
+
+   private void deviceSelectNext()
+   {
+      mRemoteControls.selectNext();
+   }
+
+   private void resetDeviceParam()
+   {
+      mRemoteControls.getParameter(0).reset();
+   }
+
+   private void toggleDeviceMode()
+   {
+      mFaderModeState.setDeviceModeActive(!mFaderModeState.isDeviceModeActive());
+      mDeviceLayer.setIsActive(mFaderModeState.isDeviceModeActive());
+      if (mFaderModeState.isDeviceModeActive())
+      {
+         mFaderModeState.setMasterModeActive(false);
+         mMasterLayer.setIsActive(false);
+         mSavedEncoderLayer = mEncoderModeGroup.getActiveLayer();
+         mEncoderModeGroup.setActiveLayer(null);
+      }
+      else
+      {
+         mEncoderModeGroup.setActiveLayer(
+            mSavedEncoderLayer != null ? mSavedEncoderLayer : mPanLayer);
+         mSavedEncoderLayer = null;
+      }
+   }
+
+   private boolean isDefaultFaderModeActive()
+   {
+      return !mFaderModeState.isMasterModeActive() && !mFaderModeState.isDeviceModeActive()
+         && !mFaderModeState.isFlipModeActive();
+   }
+
+   private boolean isShiftHeld()
+   {
+      return mFaderModeState.isShiftHeld();
    }
 
    // ---------------------------------------------------------------------------
@@ -566,53 +746,48 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initChannelStripLayer()
    {
-      // Solo
-      bindPressed(mChannelStripLayer, mSoloButton, () -> {
-         if (!mIsShiftHeld) mCursorTrack.solo().toggle();
-      });
+      mBindingHelper.bindPressed(mChannelStripLayer, mSoloButton,
+         () -> runIfNotShiftHeld(() -> mCursorTrack.solo().toggle()));
       mSoloLight.isOn().setValueSupplier(mCursorTrack.solo());
 
-      // Mute
-      bindPressed(mChannelStripLayer, mMuteButton, () -> {
-         if (!mIsShiftHeld) mCursorTrack.mute().toggle();
-      });
+      mBindingHelper.bindPressed(mChannelStripLayer, mMuteButton,
+         () -> runIfNotShiftHeld(() -> mCursorTrack.mute().toggle()));
       mMuteLight.isOn().setValueSupplier(mCursorTrack.mute());
 
-      // Arm
-      bindPressed(mChannelStripLayer, mArmButton, () -> mCursorTrack.arm().toggle());
+      mBindingHelper.bindPressed(mChannelStripLayer, mArmButton,
+         () -> mCursorTrack.arm().toggle());
       mArmLight.isOn().setValueSupplier(mCursorTrack.arm());
 
-      // Bypass (device enable) - RGB: green = enabled, red = bypassed
-      bindPressed(mChannelStripLayer, mBypassButton,
+      mBindingHelper.bindPressed(mChannelStripLayer, mBypassButton,
          () -> mCursorDevice.isEnabled().toggle());
       mBypassLight.state().setValueSupplier(() ->
          mCursorDevice.isEnabled().get() ? RGBLightState.GREEN : RGBLightState.RED);
 
-      // Link (pin/unpin cursor device) - RGB: blue = pinned
-      bindPressed(mChannelStripLayer, mLinkButton,
+      mBindingHelper.bindPressed(mChannelStripLayer, mLinkButton,
          () -> mCursorDevice.isPinned().toggle());
       mLinkLight.state().setValueSupplier(() ->
          mCursorDevice.isPinned().get() ? RGBLightState.BLUE : RGBLightState.OFF);
 
-      // Prev / Next: navigate tracks (overridden by shift layer and device layer)
-      bindPressed(mChannelStripLayer, mPrevButton, () -> {
-         if (!mIsShiftHeld)
-         {
-            if (mDeviceModeActive)
-               mCursorDevice.selectPrevious();
-            else
-               mCursorTrack.selectPrevious();
-         }
-      });
-      bindPressed(mChannelStripLayer, mNextButton, () -> {
-         if (!mIsShiftHeld)
-         {
-            if (mDeviceModeActive)
-               mCursorDevice.selectNext();
-            else
-               mCursorTrack.selectNext();
-         }
-      });
+      mBindingHelper.bindPressed(mChannelStripLayer, mPrevButton,
+         () -> runIfNotShiftHeld(this::selectPreviousNavigationTarget));
+      mBindingHelper.bindPressed(mChannelStripLayer, mNextButton,
+         () -> runIfNotShiftHeld(this::selectNextNavigationTarget));
+   }
+
+   private void selectPreviousNavigationTarget()
+   {
+      if (mFaderModeState.isDeviceModeActive())
+         mCursorDevice.selectPrevious();
+      else
+         mCursorTrack.selectPrevious();
+   }
+
+   private void selectNextNavigationTarget()
+   {
+      if (mFaderModeState.isDeviceModeActive())
+         mCursorDevice.selectNext();
+      else
+         mCursorTrack.selectNext();
    }
 
    // ---------------------------------------------------------------------------
@@ -621,41 +796,50 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initAutomationLayer()
    {
-      // Read: toggle automation write enable (Shift: automation off)
-      bindPressed(mAutoLayer, mAutoReadButton, () -> {
-         if (mIsShiftHeld)
-            mTransport.automationWriteMode().set("latch");
+      mBindingHelper.bindPressed(mAutoLayer, mAutoReadButton, () -> {
+         if (isShiftHeld())
+            setLatchAutomationMode();
          else
             mTransport.toggleWriteArrangerAutomation();
       });
-      mAutoReadLight.state().setValueSupplier(() -> {
-         final String mode = mTransport.automationWriteMode().get();
-         return "latch".equals(mode) ? RGBLightState.GREEN
-            : RGBLightState.OFF;
-      });
+      mAutoReadLight.state().setValueSupplier(this::getAutoReadLightState);
 
-      // Write: write mode (Shift: trim)
-      bindPressed(mAutoLayer, mAutoWriteButton, () -> {
-         mTransport.automationWriteMode().set("write");
-      });
-      mAutoWriteLight.state().setValueSupplier(() -> {
-         final String mode = mTransport.automationWriteMode().get();
-         return "write".equals(mode) ? RGBLightState.RED : RGBLightState.OFF;
-      });
+      mBindingHelper.bindPressed(mAutoLayer, mAutoWriteButton,
+         () -> mTransport.automationWriteMode().set("write"));
+      mAutoWriteLight.state().setValueSupplier(this::getAutoWriteLightState);
 
-      // Touch: touch mode (Shift: latch)
-      bindPressed(mAutoLayer, mAutoTouchButton, () -> {
-         if (mIsShiftHeld)
-            mTransport.automationWriteMode().set("latch");
+      mBindingHelper.bindPressed(mAutoLayer, mAutoTouchButton, () -> {
+         if (isShiftHeld())
+            setLatchAutomationMode();
          else
             mTransport.automationWriteMode().set("touch");
       });
-      mAutoTouchLight.state().setValueSupplier(() -> {
-         final String mode = mTransport.automationWriteMode().get();
-         if ("touch".equals(mode)) return RGBLightState.ORANGE;
-         if ("latch".equals(mode)) return RGBLightState.YELLOW;
-         return RGBLightState.OFF;
-      });
+      mAutoTouchLight.state().setValueSupplier(this::getAutoTouchLightState);
+   }
+
+   private void setLatchAutomationMode()
+   {
+      mTransport.automationWriteMode().set("latch");
+   }
+
+   private RGBLightState getAutoReadLightState()
+   {
+      return "latch".equals(mTransport.automationWriteMode().get())
+         ? RGBLightState.GREEN : RGBLightState.OFF;
+   }
+
+   private RGBLightState getAutoWriteLightState()
+   {
+      return "write".equals(mTransport.automationWriteMode().get())
+         ? RGBLightState.RED : RGBLightState.OFF;
+   }
+
+   private RGBLightState getAutoTouchLightState()
+   {
+      final String mode = mTransport.automationWriteMode().get();
+      if ("touch".equals(mode)) return RGBLightState.ORANGE;
+      if ("latch".equals(mode)) return RGBLightState.YELLOW;
+      return RGBLightState.OFF;
    }
 
    // ---------------------------------------------------------------------------
@@ -665,39 +849,31 @@ public class FaderPort2Extension extends ControllerExtension
    private void initShiftLayer()
    {
       // Shift+Prev = Undo
-      bindPressed(mShiftLayer, mPrevButton, () -> mApplication.undo());
+      mBindingHelper.bindPressed(mShiftLayer, mPrevButton, this::undoAction);
 
       // Shift+Next = Redo
-      bindPressed(mShiftLayer, mNextButton, () -> mApplication.redo());
+      mBindingHelper.bindPressed(mShiftLayer, mNextButton, this::redoAction);
 
       // Shift+Solo = Clear all solos
-      bindPressed(mShiftLayer, mSoloButton, () -> mCursorTrack.solo().set(false));
+      mBindingHelper.bindPressed(mShiftLayer, mSoloButton, this::clearAllSolos);
 
       // Shift+Mute = Clear all mutes
-      bindPressed(mShiftLayer, mMuteButton, () -> mCursorTrack.mute().set(false));
+      mBindingHelper.bindPressed(mShiftLayer, mMuteButton, this::clearAllMutes);
 
       // Shift+Pan = Toggle fader flip mode
-      bindPressed(mShiftLayer, mPanButton, () -> {
-         mFlipModeActive = !mFlipModeActive;
-         mFlipLayer.setIsActive(mFlipModeActive);
-         updateFaderBinding();
-      });
+      mBindingHelper.bindPressed(mShiftLayer, mPanButton, this::toggleFlipMode);
 
       // Shift+Master = Toggle detail editor panel
-      bindPressed(mShiftLayer, mMasterButton,
-         () -> mApplication.toggleNoteEditor());
+      mBindingHelper.bindPressed(mShiftLayer, mMasterButton, this::toggleNoteEditorAction);
 
       // Shift+Click = Toggle mixer panel
-      bindPressed(mShiftLayer, mClickButton,
-         () -> mApplication.toggleMixer());
+      mBindingHelper.bindPressed(mShiftLayer, mClickButton, this::toggleMixerAction);
 
       // Shift+Section = Toggle device panel
-      bindPressed(mShiftLayer, mSectionButton,
-         () -> mApplication.toggleDevices());
+      mBindingHelper.bindPressed(mShiftLayer, mSectionButton, this::toggleDevicesAction);
 
       // Shift+Marker = Toggle browser
-      bindPressed(mShiftLayer, mMarkerButton,
-         () -> mApplication.toggleBrowserVisibility());
+      mBindingHelper.bindPressed(mShiftLayer, mMarkerButton, this::toggleBrowserAction);
    }
 
    // ---------------------------------------------------------------------------
@@ -706,8 +882,8 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initPanLayer()
    {
-      bindEncoder(mPanLayer, mCursorTrack.pan().value());
-      bindPressed(mPanLayer, mEncoderPush, () -> mCursorTrack.pan().reset());
+      mBindingHelper.bindEncoder(mPanLayer, mCursorTrack.pan().value());
+      mBindingHelper.bindPressed(mPanLayer, mEncoderPush, this::resetPan);
       mPanLight.state().setValueSupplier(() ->
          mPanLayer.isActive() ? RGBLightState.GREEN : RGBLightState.OFF);
    }
@@ -718,9 +894,9 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initChannelNavLayer()
    {
-      bindEncoderStepping(mChannelNavLayer,
-         () -> mCursorTrack.selectPrevious(),
-         () -> mCursorTrack.selectNext());
+         mBindingHelper.bindEncoderStepping(mChannelNavLayer,
+            this::selectPreviousTrack,
+            this::selectNextTrack);
       mChannelLight.state().setValueSupplier(() ->
          mChannelNavLayer.isActive() ? RGBLightState.CYAN : RGBLightState.OFF);
    }
@@ -731,11 +907,10 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initScrollLayer()
    {
-      bindEncoderStepping(mScrollLayer,
-         () -> mTransport.incPosition(-1, true),
-         () -> mTransport.incPosition(1, true));
-      bindPressed(mScrollLayer, mEncoderPush,
-         () -> mTransport.play());
+         mBindingHelper.bindEncoderStepping(mScrollLayer,
+            this::scrollLeft,
+            this::scrollRight);
+         mBindingHelper.bindPressed(mScrollLayer, mEncoderPush, this::startPlayback);
       mScrollLight.state().setValueSupplier(() ->
          mScrollLayer.isActive() ? RGBLightState.YELLOW : RGBLightState.OFF);
    }
@@ -746,9 +921,9 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initMarkerLayer()
    {
-      bindEncoderStepping(mMarkerLayer,
-         () -> mTransport.jumpToPreviousCueMarker(),
-         () -> mTransport.jumpToNextCueMarker());
+         mBindingHelper.bindEncoderStepping(mMarkerLayer,
+            this::jumpToPreviousMarker,
+            this::jumpToNextMarker);
 
       mMarkerLight.state().setValueSupplier(() ->
          mMarkerLayer.isActive() ? RGBLightState.MAGENTA : RGBLightState.OFF);
@@ -769,13 +944,13 @@ public class FaderPort2Extension extends ControllerExtension
 
    private void initDeviceLayer()
    {
-      final RemoteControl param = mRemoteControls.getParameter(0);
+         final RemoteControl param = mRemoteControls.getParameter(0);
       // Motor feedback handled by central observer in initDefaultLayer
 
-      bindEncoderStepping(mDeviceLayer,
-         () -> mRemoteControls.selectPrevious(),
-         () -> mRemoteControls.selectNext());
-      bindPressed(mDeviceLayer, mEncoderPush, () -> param.reset());
+         mBindingHelper.bindEncoderStepping(mDeviceLayer,
+            this::deviceSelectPrevious,
+            this::deviceSelectNext);
+         mBindingHelper.bindPressed(mDeviceLayer, mEncoderPush, this::resetDeviceParam);
    }
 
    // ---------------------------------------------------------------------------
@@ -785,7 +960,7 @@ public class FaderPort2Extension extends ControllerExtension
    private void initFlipLayer()
    {
       // Motor feedback handled by central observer in initDefaultLayer
-      bindEncoder(mFlipLayer, mCursorTrack.volume().value());
+      mBindingHelper.bindEncoder(mFlipLayer, mCursorTrack.volume().value());
    }
 
    // ===========================================================================
@@ -797,9 +972,9 @@ public class FaderPort2Extension extends ControllerExtension
     */
    private SettableRangedValue getActiveFaderTarget()
    {
-      if (mDeviceModeActive) return mRemoteControls.getParameter(0).value();
-      if (mMasterModeActive) return mMasterTrack.volume().value();
-      if (mFlipModeActive) return mCursorTrack.pan().value();
+      if (mFaderModeState.isDeviceModeActive()) return mRemoteControls.getParameter(0).value();
+      if (mFaderModeState.isMasterModeActive()) return mMasterTrack.volume().value();
+      if (mFaderModeState.isFlipModeActive()) return mCursorTrack.pan().value();
       return mCursorTrack.volume().value();
    }
 
@@ -809,17 +984,37 @@ public class FaderPort2Extension extends ControllerExtension
     */
    private void updateFaderBinding()
    {
-      updateFaderHardwareBinding();
+      final SettableRangedValue target = getActiveFaderTarget();
+      setFaderBinding(target);
    }
 
    /**
-    * Drives the motor fader to the position of the currently active target.
-    * The fader → parameter direction is handled by the direct MIDI callback
-    * in createMotorFader, so no Bitwig binding is needed here.
+    * Creates and manages the hardware binding for the fader to send values to the DAW.
+    * Removes any existing binding and creates a new one for the currently active target.
+    * Motor fader feedback is handled separately by the value observers.
     */
    private void updateFaderHardwareBinding()
    {
-      final SettableRangedValue target = getActiveFaderTarget();
+      setFaderBinding(getActiveFaderTarget());
+   }
+
+   private void setFaderBinding(final SettableRangedValue target)
+   {
+      // Remove old binding if it exists
+      if (mFaderBinding != null)
+      {
+         mFaderBinding.removeBinding();
+         mFaderBinding = null;
+      }
+
+      // Create new binding for the active target
+      // This allows the fader to send values to the DAW when moved
+      if (target != null)
+      {
+         mFaderBinding = mFader.addBindingWithRange(target, 0, 1);
+      }
+
+      // Also update motor fader position to show current target value
       final int value14bit = (int) (target.get() * 16383);
       sendFaderPosition(value14bit);
    }
@@ -843,137 +1038,7 @@ public class FaderPort2Extension extends ControllerExtension
       mMidiOut.sendMidi(0xE0, lsb, msb);
    }
 
-   // ===========================================================================
-   // Binding Helpers
-   // ===========================================================================
-
-   /**
-    * Bind a button press to a Runnable action within a layer.
-    * The HardwareActionBindable is created immediately (during init),
-    * and only the binding is added/removed at runtime.
-    */
-   private void bindPressed(final Layer layer, final HardwareButton button,
-      final Runnable action)
-   {
-      final HardwareActionBindable actionBindable =
-         getHost().createAction(action, () -> "");
-      layer.addBinding(new com.smetoyer.bitwig.faderport2.framework.Binding()
-      {
-         private HardwareActionBinding mBinding;
-
-         @Override
-         protected void onActivate()
-         {
-            mBinding = button.pressedAction().addBinding(actionBindable);
-         }
-
-         @Override
-         protected void onDeactivate()
-         {
-            if (mBinding != null)
-            {
-               mBinding.removeBinding();
-               mBinding = null;
-            }
-         }
-      });
-   }
-
-   /**
-    * Bind a button release to a Runnable action within a layer.
-    */
-   private void bindReleased(final Layer layer, final HardwareButton button,
-      final Runnable action)
-   {
-      final HardwareActionBindable actionBindable =
-         getHost().createAction(action, () -> "");
-      layer.addBinding(new com.smetoyer.bitwig.faderport2.framework.Binding()
-      {
-         private HardwareActionBinding mBinding;
-
-         @Override
-         protected void onActivate()
-         {
-            mBinding = button.releasedAction().addBinding(actionBindable);
-         }
-
-         @Override
-         protected void onDeactivate()
-         {
-            if (mBinding != null)
-            {
-               mBinding.removeBinding();
-               mBinding = null;
-            }
-         }
-      });
-   }
-
-   /**
-    * Bind the encoder (relative control) to a ranged value within a layer.
-    */
-   private void bindEncoder(final Layer layer, final SettableRangedValue target)
-   {
-      layer.addBinding(new com.smetoyer.bitwig.faderport2.framework.Binding()
-      {
-         private RelativeHardwareControlBinding mBinding;
-
-         @Override
-         protected void onActivate()
-         {
-            mBinding = mEncoder.addBindingWithRange(target, 0, 1);
-         }
-
-         @Override
-         protected void onDeactivate()
-         {
-            if (mBinding != null)
-            {
-               mBinding.removeBinding();
-               mBinding = null;
-            }
-         }
-      });
-   }
-
-   /**
-    * Bind the encoder for stepping through discrete items
-    * (prev/next track, prev/next parameter, etc.).
-    * All Bitwig objects are created during init; only bindings change at runtime.
-    */
-   private void bindEncoderStepping(final Layer layer,
-      final Runnable decrementAction, final Runnable incrementAction)
-   {
-      final ControllerHost host = getHost();
-      // The API's first parameter fires on positive (rightward) encoder movement,
-      // so increment goes first to make right-turn = forward/next/down.
-      final RelativeHardwarControlBindable stepTarget =
-         host.createRelativeHardwareControlStepTarget(
-            host.createAction(incrementAction, () -> ""),
-            host.createAction(decrementAction, () -> ""));
-
-      layer.addBinding(new com.smetoyer.bitwig.faderport2.framework.Binding()
-      {
-         private RelativeHardwareControlBinding mBinding;
-
-         @Override
-         protected void onActivate()
-         {
-            mBinding = stepTarget.addBindingWithSensitivity(mEncoder, 1.0);
-         }
-
-         @Override
-         protected void onDeactivate()
-         {
-            if (mBinding != null)
-            {
-               mBinding.removeBinding();
-               mBinding = null;
-            }
-         }
-      });
-   }
-
+   
    // ===========================================================================
    // Keep-Alive Timer
    // ===========================================================================
