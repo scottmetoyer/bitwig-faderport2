@@ -13,7 +13,7 @@ dependencies {
 }
 
 group = 'com.smetoyer.bitwig'
-version = '1.0.0'
+version = '1.0.1'
 description = 'PreSonus FaderPort v2 Controller Extension for Bitwig Studio'
 
 java {

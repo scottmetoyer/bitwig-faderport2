@@ -238,10 +238,16 @@ public class FaderPort2Extension extends ControllerExtension
       mFader.setHardwareButton(mFaderTouch);
 
       // Bypass Bitwig's pickup/takeover mode for the motorized fader.
-      // When the user is physically touching the fader, directly apply its
-      // 14-bit pitch bend value to the active target — no pickup delay.
+      // Directly apply the fader's 14-bit pitch bend value to the active
+      // target whenever it arrives — no pickup delay. We intentionally do
+      // NOT gate this on fader-touch: the capacitive touch note (0x68) can
+      // fail to register (e.g. dry skin, or an ungrounded laptop on battery),
+      // which would leave the fader unable to change volume even though motor
+      // feedback still works. Motor feedback is already suppressed while the
+      // fader is touched on the output side (see onFaderTargetChanged), so
+      // applying incoming pitch bend unconditionally is safe.
       midiIn.setMidiCallback((status, data1, data2) -> {
-         if (status == 0xE0 && mFaderTouch.isPressed().get())
+         if (status == 0xE0)
          {
             final int value14bit = (data1 & 0x7F) | ((data2 & 0x7F) << 7);
             getActiveFaderTarget().set(value14bit / 16383.0);
